@@ -1,3 +1,5 @@
+Important note: except for this note at the very beginning of this document, which I wrote myself, I (@mgomezch) generated 100% of this repository with Gemini 4 Neon running in Antigravity.  I haven't tested this on Windows or Mac, only on Linux where I play myself.  Moreover, I haven't actually tested this full project with the game, though I did use an ad-hoc script (that was the basis for this project, and that I also generated in Antigravity) to back up and restore saves for the game and it worked great.  Another thing you may want to try, if you're trying to restore multiplayer saves, is getting your agents to reconstruct save files from `savegames/scores_multiplayer.json`.  I had great success doing this for multiplayer games where I had backups with that script for my own game as the server host, but the folks playing with me didn't have their saves backed up; the agent was able to reconstruct their save files almost perfectly, though with some minor loss of inventory data details.
+
 # Barony Backup
 
 Automatic save backup menu bar / system tray app (and CLI) for [Barony](https://www.baronygame.com/) on **macOS**, **Windows**, and **Linux**.
