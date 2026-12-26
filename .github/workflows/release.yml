@@ -1,0 +1,196 @@
+name: Build and release
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+      - run: go test -v -race ./...
+
+  build-macos:
+    needs: test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+            echo "tag=${GITHUB_REF#refs/tags/}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.0.0-${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+            echo "tag=dev" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build universal macOS binary (arm64 + amd64)
+        run: |
+          mkdir -p dist/macos
+          CGO_ENABLED=1 GOOS=darwin GOARCH=arm64 go build \
+            -ldflags="-s -w -X main.Version=${{ steps.ver.outputs.tag }}" \
+            -o dist/macos/barony-backup-arm64 ./cmd/barony-backup
+          CGO_ENABLED=1 GOOS=darwin GOARCH=amd64 go build \
+            -ldflags="-s -w -X main.Version=${{ steps.ver.outputs.tag }}" \
+            -o dist/macos/barony-backup-amd64 ./cmd/barony-backup
+          lipo -create -output dist/macos/barony-backup \
+            dist/macos/barony-backup-arm64 \
+            dist/macos/barony-backup-amd64
+          file dist/macos/barony-backup
+
+      - name: Build AppIcon.icns and Barony Backup.app bundle
+        run: |
+          ICONSET=dist/macos/AppIcon.iconset
+          mkdir -p "$ICONSET"
+          SRC=packaging/macos/app_icon_512.png
+          sips -z 16 16     "$SRC" --out "$ICONSET/icon_16x16.png" >/dev/null
+          sips -z 32 32     "$SRC" --out "$ICONSET/icon_16x16@2x.png" >/dev/null
+          sips -z 32 32     "$SRC" --out "$ICONSET/icon_32x32.png" >/dev/null
+          sips -z 64 64     "$SRC" --out "$ICONSET/icon_32x32@2x.png" >/dev/null
+          sips -z 128 128   "$SRC" --out "$ICONSET/icon_128x128.png" >/dev/null
+          sips -z 256 256   "$SRC" --out "$ICONSET/icon_128x128@2x.png" >/dev/null
+          sips -z 256 256   "$SRC" --out "$ICONSET/icon_256x256.png" >/dev/null
+          sips -z 512 512   "$SRC" --out "$ICONSET/icon_256x256@2x.png" >/dev/null
+          sips -z 512 512   "$SRC" --out "$ICONSET/icon_512x512.png" >/dev/null
+          iconutil -c icns "$ICONSET" -o dist/macos/AppIcon.icns
+
+          APP="dist/macos/bundle/Barony Backup.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp dist/macos/barony-backup "$APP/Contents/MacOS/barony-backup"
+          chmod +x "$APP/Contents/MacOS/barony-backup"
+          cp dist/macos/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+          sed "s/__VERSION__/${{ steps.ver.outputs.version }}/g" packaging/macos/Info.plist > "$APP/Contents/Info.plist"
+          cp packaging/macos/README.txt dist/macos/bundle/README.txt
+
+          # Ad-hoc sign the universal app bundle (required for Apple Silicon).
+          codesign --force --deep --sign - "$APP"
+          codesign --verify --deep --strict "$APP"
+
+          ditto -c -k --sequesterRsrc dist/macos/bundle dist/macos/BaronyBackup-macOS-universal.zip
+          unzip -l dist/macos/BaronyBackup-macOS-universal.zip | head -n 20
+          ls -lh dist/macos/BaronyBackup-macOS-universal.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-release
+          path: dist/macos/BaronyBackup-macOS-universal.zip
+
+  build-windows:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Determine version
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $tag = $env:GITHUB_REF.Substring("refs/tags/".Length)
+          } else {
+            $tag = "dev"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Embed Windows icon and build BaronyBackup.exe
+        shell: pwsh
+        run: |
+          go install github.com/akavel/rsrc@latest
+          $gopath = (go env GOPATH)
+          & "$gopath\bin\rsrc.exe" -arch amd64 -ico internal\assets\icon_tray.ico -o cmd\barony-backup\rsrc_windows_amd64.syso
+          New-Item -ItemType Directory -Force -Path dist\windows\bundle | Out-Null
+          $env:CGO_ENABLED = "0"
+          $env:GOOS = "windows"
+          $env:GOARCH = "amd64"
+          go build -ldflags="-H=windowsgui -s -w -X main.Version=${{ steps.ver.outputs.tag }}" -o dist\windows\bundle\BaronyBackup.exe .\cmd\barony-backup
+          Copy-Item packaging\windows\README.txt dist\windows\bundle\README.txt
+          Compress-Archive -Path dist\windows\bundle\* -DestinationPath dist\windows\BaronyBackup-Windows-x64.zip -Force
+          Get-Item dist\windows\BaronyBackup-Windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist/windows/BaronyBackup-Windows-x64.zip
+
+  build-linux:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.25'
+
+      - name: Build Linux binary
+        run: |
+          TAG="dev"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          mkdir -p dist/linux
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build \
+            -ldflags="-s -w -X main.Version=${TAG}" \
+            -o dist/linux/barony-backup ./cmd/barony-backup
+          tar -C dist/linux -czf dist/linux/BaronyBackup-Linux-x64.tar.gz barony-backup
+          ls -lh dist/linux/BaronyBackup-Linux-x64.tar.gz
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: dist/linux/BaronyBackup-Linux-x64.tar.gz
+
+  release:
+    needs: [ build-macos, build-windows, build-linux ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          cat <<'EOF' > /tmp/release_notes.md
+          Automatic Barony save backup menu bar / system tray app for **macOS**, **Windows**, and **Linux**.
+
+          ### macOS (Apple Silicon & Intel)
+          Run in Terminal (easiest — avoids macOS quarantine prompts):
+          ```sh
+          curl -fsSL https://github.com/mgomezch/barony-backup/releases/latest/download/BaronyBackup-macOS-universal.zip -o /tmp/BaronyBackup.zip && rm -rf /tmp/BaronyBackup && unzip -oq /tmp/BaronyBackup.zip -d /tmp/BaronyBackup && rm -rf "/Applications/Barony Backup.app" && mv "/tmp/BaronyBackup/Barony Backup.app" /Applications/ && open "/Applications/Barony Backup.app"
+          ```
+          Or download `BaronyBackup-macOS-universal.zip`, drag `Barony Backup.app` to Applications, and allow it in **System Settings → Privacy & Security → Open Anyway**.
+
+          ### Windows (64-bit)
+          1. Download `BaronyBackup-Windows-x64.zip` and extract it to a permanent folder.
+          2. Double-click `BaronyBackup.exe` (if Windows SmartScreen prompts once, click **More info → Run anyway**).
+          3. Right-click the shield icon in your system tray and check **Start at Login**.
+          EOF
+          gh release create "$TAG" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --title "Barony Backup $TAG" \
+            --notes-file /tmp/release_notes.md \
+            dist/BaronyBackup-macOS-universal.zip \
+            dist/BaronyBackup-Windows-x64.zip \
+            dist/BaronyBackup-Linux-x64.tar.gz
